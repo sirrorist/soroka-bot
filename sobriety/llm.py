@@ -299,9 +299,12 @@ class ChatService:
         with self.lock:
             return user_id in self.active
 
-    def submit(self, user_id, chat_id, text, history):
-        """Queue a reply. Returns 'busy', 'full' or 'ok'."""
-        system = self.config.system + (HINT if self._tools_on() else "")
+    def submit(self, user_id, chat_id, text, history, abilities=""):
+        """Queue a reply. Returns 'busy', 'full' or 'ok'.
+
+        `abilities` is appended to the system text (also a custom one).
+        """
+        system = self.config.system + abilities + (HINT if self._tools_on() else "")
         messages = [{"role": "system", "content": system}]
         messages += window(history, self.config.history_chars)
         messages.append({"role": "user", "content": text[:MAX_INPUT]})
@@ -439,7 +442,10 @@ class ChatService:
                     # The model does not take `tools`: work as before, without search.
                     self.tools_off = True
                     log.warning("Поиск: модель не принимает tools, поиск выключен")
-                    messages[0] = {"role": "system", "content": self.config.system}
+                    messages[0] = {
+                        "role": "system",
+                        "content": messages[0]["content"].removesuffix(HINT),
+                    }
                     offer = None
                     continue
                 log.warning("LLM: роутер недоступен (%s)", exc)

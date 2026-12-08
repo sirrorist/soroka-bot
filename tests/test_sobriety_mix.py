@@ -1,5 +1,6 @@
 """Mixes: ffmpeg arguments, the two-file flow, cleanup. One real ffmpeg run if present."""
 
+import json
 import shutil
 import subprocess
 import threading
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from sobriety import bot as bot_module
 from sobriety import mixer
 from sobriety.api import ApiError, FileTooBig, NetworkError
 from sobriety.bot import Bot
@@ -397,3 +399,156 @@ def test_real_ffmpeg_refuses_playlists_and_concat_scripts_but_reads_media(tmp_pa
         make("a.webm", *opus),
     ):
         assert 2 < mixer.probe(good) < 4
+
+
+def mix_app(tmp_path, enabled=True):
+    store = Store(tmp_path / "h.sqlite3")
+    settings = Settings(
+        "0:fake", (Subject(101, "alice_test"),), (Binding(101, -100, 7),)
+    )
+    api, submitted = FakeApi(), []
+
+    class Chat:
+        def submit(self, user_id, chat_id, text, history, abilities=""):
+            submitted.append(abilities)
+            return "ok"
+
+        def drain(self):
+            return []
+
+    mixer_stub = SimpleNamespace(enabled=enabled)
+    bot = Bot(
+        settings,
+        store,
+        api,
+        "tracker_bot",
+        lambda: MONDAY,
+        chat=Chat(),
+        mixer=mixer_stub,
+    )
+    return SimpleNamespace(bot=bot, api=api, submitted=submitted, store=store)
+
+
+@pytest.mark.parametrize(
+    "enabled,actor,chat,mentioned",
+    [
+        (True, 101, 101, True),
+        (False, 101, 101, False),  # mixer.start() gave False
+        (True, 303, 303, False),  # not a subject: no model at all
+    ],
+)
+def test_model_is_told_about_mixes_only_where_they_work(
+    tmp_path, enabled, actor, chat, mentioned
+):
+    app = mix_app(tmp_path, enabled)
+    app.bot.handle(
+        {"update_id": 1, "message": message(actor, chat, text="Умеешь миксы?")}
+    )
+    if actor == 101:
+        assert app.submitted == [bot_module.MIX_ABILITY if mentioned else ""]
+    else:
+        assert app.submitted == []
+    app.store.close()
+
+
+def test_abilities_are_appended_to_a_custom_system_text():
+    from sobriety.llm import ChatService, LLMConfig
+
+    class NoJobs(ChatService):
+        def _tools_on(self):
+            return False
+
+    config = LLMConfig("https://r.test/v1", "k", "m", system="Свой текст.")
+    chat = NoJobs(config, "0:fake", api=FakeApi())
+    chat.submit(101, 101, "привет", [], bot_module.MIX_ABILITY)
+    system = chat.jobs.get_nowait().messages[0]["content"]
+    assert system.startswith("Свой текст.") and "два файла" in system
+
+
+def test_help_mentions_mixes_only_when_enabled(tmp_path):
+    for enabled in (True, False):
+        app = mix_app(tmp_path / str(enabled), enabled)
+        app.bot.handle({"update_id": 1, "message": message(text="/help")})
+        said = [f["text"] for m, f in app.api.calls if m == "sendMessage"][-1]
+        assert ("Миксы" in said) is enabled
+        app.store.close()
+
+
+def test_stranger_gets_no_help(tmp_path):
+    app = mix_app(tmp_path)
+    app.bot.handle({"update_id": 1, "message": message(303, 303, text="/help")})
+    assert not [1 for m, f in app.api.calls if m == "sendMessage"]
+    app.store.close()
+
+
+def test_first_file_hint_says_what_comes_next(service):
+    service.svc.accept(101, 101, "f1", 1000)
+    wait_idle(service.svc)
+    said = texts(service.api)
+    assert len(said) == 1 and "второй" in said[0] and "склейку или наложение" in said[0]
+
+
+@pytest.mark.parametrize("tools_on", [True, False])
+def test_system_text_is_system_then_abilities_then_hint(tools_on):
+    from sobriety.llm import ChatService, LLMConfig
+    from sobriety.tools import HINT
+
+    class Chat(ChatService):
+        def _tools_on(self):
+            return tools_on
+
+    config = LLMConfig("https://r.test/v1", "k", "m", system="Свой текст.")
+    chat = Chat(config, "0:fake", api=FakeApi())
+    chat.submit(101, 101, "привет", [], bot_module.MIX_ABILITY)
+    system = chat.jobs.get_nowait().messages[0]["content"]
+    expected = "Свой текст." + bot_module.MIX_ABILITY + (HINT if tools_on else "")
+    assert system == expected
+
+
+def test_help_is_in_the_menu_only_when_chat_or_working_mixer(tmp_path):
+    def menu(chat, mixer):
+        store = Store(tmp_path / f"m{bool(chat)}{getattr(mixer, 'enabled', None)}.db")
+        settings = Settings("0:fake", (Subject(101, "alice_test"),), ())
+        bot = Bot(
+            settings,
+            store,
+            FakeApi(),
+            "tracker_bot",
+            lambda: MONDAY,
+            chat=chat,
+            mixer=mixer,
+        )
+        names = [c["command"] for c in bot.commands(ai=True)]
+        store.close()
+        return names
+
+    off, on = SimpleNamespace(enabled=False), SimpleNamespace(enabled=True)
+    assert "help" not in menu(None, off)
+    assert "help" not in menu(None, None)
+    assert "help" in menu(None, on)
+    assert "help" in menu(object(), off)
+
+
+def test_help_gives_nothing_in_a_group_or_to_a_gift_guest(tmp_path):
+    app = mix_app(tmp_path)
+    app.bot.handle(
+        {"update_id": 1, "message": message(101, -100, thread=7, text="/help")}
+    )
+    app.store.close()
+    assert not [1 for m, f in app.api.calls if m == "sendMessage"]
+
+
+def test_gift_guest_help_is_silent_and_opens_nothing(tmp_path):
+    app = mix_app(tmp_path)
+    expires = MONDAY.timestamp() + 3600
+    invite = {"actor": 303, "expires": expires, "uid": 101, "chat": -100, "thread": 7}
+    app.store.db.execute(
+        "INSERT INTO meta VALUES (?, ?)", ("gift_invite:tok", json.dumps(invite))
+    )
+    app.store.activate_gift("tok", 303, MONDAY)
+    app.bot.handle({"update_id": 2, "message": message(303, 303, text="/help")})
+    sent = [f["text"] for m, f in app.api.calls if m == "sendMessage"]
+    access = app.store.gift_access(303, MONDAY)
+    app.store.close()
+    assert sent == [] and access  # nothing said, nothing opened, access untouched
+    assert not [1 for m, f in app.api.calls if m == "setMyCommands"]

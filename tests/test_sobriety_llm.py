@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from sobriety import bot as bot_module
 from sobriety.api import ApiError
 from sobriety.bot import Bot
 from sobriety.llm import ChatService, LLMConfig, RouterError, split, stream, window
@@ -26,8 +27,9 @@ class FakeChat:
         self.stopped = []
         self.done = []
 
-    def submit(self, user_id, chat_id, text, history):
+    def submit(self, user_id, chat_id, text, history, abilities=""):
         self.submitted.append((user_id, chat_id, text, history))
+        self.abilities = abilities
         return self.state
 
     def stop(self, chat_id, draft_id):
@@ -128,7 +130,7 @@ def test_new_command_clears_history(app):
 def test_new_is_offered_only_in_private_menu_of_subject(app):
     send(app, text="/start")
     commands = [f for m, f in app.api.calls if m == "setMyCommands"][-1]["commands"]
-    assert [c["command"] for c in commands] == ["sober", "new"]
+    assert [c["command"] for c in commands] == ["sober", "new", "help"]
     assert [c["command"] for c in app.bot.commands()] == ["sober"]
 
 
@@ -301,3 +303,15 @@ def test_bad_reasoning_effort_is_rejected(monkeypatch):
     set_router_env(monkeypatch, "max")
     with pytest.raises(ValueError):
         LLMConfig.from_env()
+
+
+def test_model_gets_mix_ability_only_where_mixes_work(app):
+    app.bot.mixer = SimpleNamespace(enabled=True)
+    send(app, text="Умеешь миксы?")
+    assert app.chat.abilities == bot_module.MIX_ABILITY
+    app.bot.mixer = SimpleNamespace(enabled=False)
+    send(app, update_id=2, text="А теперь?")
+    assert app.chat.abilities == ""
+    app.bot.mixer = None
+    send(app, update_id=3, text="И без бота миксов?")
+    assert app.chat.abilities == ""

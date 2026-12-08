@@ -22,6 +22,19 @@ from .views import (
 
 log = logging.getLogger("sobriety")
 
+MIX_HELP = (
+    "Миксы: пришлите мне в личку два трека подряд (аудио, голосовое или видео, "
+    "до 20 МБ каждый), затем выберите кнопкой склейку или наложение. "
+    "Получите mp3 на 15-30 секунд."
+)
+# Told to the model, so it does not claim the bot cannot make mixes.
+MIX_ABILITY = (
+    " Миксы умеет делать сам бот, а не ты: человек присылает в личку два файла "
+    "подряд (аудио, голосовое или видео, до 20 МБ), затем выбирает кнопкой склейку "
+    "или наложение; итог - mp3 на 15-30 секунд. Если спросят про миксы, объясни это "
+    "и не говори, что бот так не умеет."
+)
+
 
 class Bot:
     def __init__(self, settings, store, api, username, now=None, chat=None, mixer=None):
@@ -281,7 +294,26 @@ class Bot:
         result = [{"command": "sober", "description": "Открыть панель"}]
         if ai and self.chat:
             result.append({"command": "new", "description": "Новый разговор с ИИ"})
+        if ai and (self.chat or (self.mixer and self.mixer.enabled)):
+            result.append({"command": "help", "description": "Что я умею"})
         return result
+
+    def mixes_for(self, actor, message):
+        """Mixes work for a subject in private when the mixer started."""
+        return bool(
+            self.mixer
+            and self.mixer.enabled
+            and message["chat"]["type"] == "private"
+            and actor in {s.user_id for s in self.settings.subjects}
+        )
+
+    def help_text(self, actor, message):
+        lines = ["Я считаю дни трезвости: /sober открывает панель."]
+        if self.chat:
+            lines.append("Со мной можно поговорить: /new начинает новый разговор.")
+        if self.mixes_for(actor, message):
+            lines.append(MIX_HELP)
+        return "\n".join(lines)
 
     def save_chat_turns(self):
         if not self.chat:
@@ -296,7 +328,8 @@ class Bot:
             return
         self.save_chat_turns()
         history = self.store.chat_history(actor, self.now())
-        state = self.chat.submit(actor, message["chat"]["id"], text, history)
+        abilities = MIX_ABILITY if self.mixes_for(actor, message) else ""
+        state = self.chat.submit(actor, message["chat"]["id"], text, history, abilities)
         if state == "busy":
             self.send(message, "Я ещё отвечаю на прошлое сообщение. Подождите немного.")
         elif state == "full":
@@ -415,6 +448,9 @@ class Bot:
                 return
             private = message["chat"]["type"] == "private"
             subject = actor in {s.user_id for s in self.settings.subjects}
+            if private and base == "/help" and subject:
+                self.send(message, self.help_text(actor, message))
+                return
             if private and base == "/new" and self.chat and subject:
                 self.save_chat_turns()
                 self.store.clear_chat(actor)

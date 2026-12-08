@@ -199,7 +199,10 @@ class MixService:
             entry.stamp = self.clock()
             count = len(entry.files)
         if count == 1:
-            self._say(task.chat_id, "Первый трек принят. Пришлите второй.")
+            self._say(
+                task.chat_id,
+                "Первый трек принят. Пришлите второй, потом выберете склейку или наложение.",
+            )
             return
         rows = [
             [

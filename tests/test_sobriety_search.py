@@ -421,3 +421,28 @@ def test_400_after_tool_results_is_an_ordinary_failure_not_a_global_off():
     api, service = run(streamer, FakeTools())
     assert service.tools_off is False
     assert "Не получилось" in sent(api)[0]
+
+
+@pytest.mark.parametrize("system", [None, "Свой текст."])
+def test_tools_refusal_keeps_abilities_and_drops_only_the_hint(system):
+    from sobriety.bot import MIX_ABILITY
+    from sobriety.tools import HINT
+
+    seen = []
+
+    def streamer(config, messages, stop, tools=None, tool_choice="auto"):
+        seen.append(messages[0]["content"])
+        if tools:
+            raise RouterError("HTTP 400", 400)
+        yield "ок"
+
+    config = CONFIG if system is None else dataclasses.replace(CONFIG, system=system)
+    api = RecordingApi()
+    service = ChatService(config, "0:x", api=api, streamer=streamer, tools=FakeTools())
+    service.start()
+    service.submit(101, 101, "вопрос", [], MIX_ABILITY)
+    deadline = time.monotonic() + 5
+    while service.busy(101) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    service.shutdown()
+    assert seen == [config.system + MIX_ABILITY + HINT, config.system + MIX_ABILITY]
