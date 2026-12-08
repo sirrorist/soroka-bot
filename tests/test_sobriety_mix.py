@@ -34,11 +34,16 @@ def test_plan_rejects_short_tracks_and_unknown_mode():
     with pytest.raises(MixError):
         plan("overlay", 10, 8)
     with pytest.raises(MixError):
+        plan("overlay", 10, 100)  # the first track (music) sets the length
+    with pytest.raises(MixError):
+        plan("overlay", 100, 0.2)  # too short to loop
+    with pytest.raises(MixError):
         plan("echo", 100, 100)
 
 
 def test_plan_overlay_is_capped_at_30_seconds():
-    assert plan("overlay", 400, 20) == (30.0, 20, 30.0)
+    assert plan("overlay", 400, 20) == (30.0, 30.0, 30.0)
+    assert plan("overlay", 16, 400) == (16, 16, 16)  # music sets the length
     assert plan("overlay", 16, 16)[2] == 16
 
 
@@ -55,14 +60,53 @@ def test_concat_arguments():
     assert args[-1] == "/w/o.mp3" and "-vn" in args and "-nostdin" in args
 
 
-def test_overlay_arguments_quiet_second_track_and_length():
-    args, total = build("overlay", Path("a"), Path("b"), Path("o.mp3"), 100, 100)
-    graph = args[args.index("-filter_complex") + 1]
-    assert "volume=0.3" in graph and "amix=inputs=2" in graph
-    assert "normalize=0" in graph and total == 30.0
-    # the volume applies to the second input only
-    assert graph.index("[1:a]") < graph.index("volume") < graph.index("amix")
+def overlay(dur_a, dur_b):
+    args, total = build("overlay", Path("a"), Path("b"), Path("o.mp3"), dur_a, dur_b)
+    return args, total, args[args.index("-filter_complex") + 1]
+
+
+def test_overlay_loops_a_short_second_track_over_the_whole_mix():
+    args, total, graph = overlay(100, 4)
+    assert total == 30.0
+    # -stream_loop sits on the second input only, before its -t and -i
+    pos = args.index("-stream_loop")
+    assert args.count("-stream_loop") == 1 and args[pos + 1] == "-1"
+    assert args[pos + 2 :][:4] == ["-t", "30.00", "-i", "b"]
+    assert pos > args.index("a")
+    # the whitelists still guard both inputs
+    assert (
+        args.count("-protocol_whitelist") == 2 and args.count("-format_whitelist") == 2
+    )
     assert args[args.index("-map") - 1] == "30.00"
+
+
+def test_overlay_levels_bed_under_foreground_on_top():
+    _, _, graph = overlay(100, 4)
+    assert mixer.BED_GAIN < mixer.TOP_GAIN == 1.0
+    assert graph.index("[0:a]") < graph.index("volume=0.6") < graph.index("[x]")
+    assert graph.index("[1:a]") < graph.index("volume=1[y]") < graph.index("amix")
+    assert "amix=inputs=2" in graph and "normalize=0" in graph
+    assert "alimiter=limit=0.89:level=0" in graph  # no auto level-up to 0 dBFS
+
+
+def test_overlay_does_not_loop_a_second_track_that_is_long_enough():
+    args, total, _ = overlay(100, 50)
+    assert "-stream_loop" not in args and total == 30.0
+    assert args[args.index("-i", args.index("-i") + 1) - 1] == "30.00"  # trimmed
+    args, total, _ = overlay(20, 20)
+    assert "-stream_loop" not in args and total == 20
+
+
+def test_concat_is_untouched_by_the_overlay_rework():
+    args, _ = build("concat", Path("a"), Path("b"), Path("o.mp3"), 100, 50)
+    assert "-stream_loop" not in args
+    assert "volume" not in args[args.index("-filter_complex") + 1]
+
+
+def test_texts_explain_order_loop_and_limits():
+    assert "музыка" in bot_module.MIX_ABILITY and "зацикл" in bot_module.MIX_ABILITY
+    assert "не режет" in bot_module.MIX_ABILITY and "пока нет" in bot_module.MIX_ABILITY
+    assert "сначала пришлите музыку" in bot_module.MIX_HELP
 
 
 def test_extract_accepts_audio_video_and_media_documents_only():
@@ -312,6 +356,23 @@ def test_real_ffmpeg_run_on_generated_files(tmp_path, mode):
     assert abs(mixer.probe(out) - seconds) < 1.5
 
 
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg is not installed")
+def test_real_ffmpeg_loops_a_short_second_track_over_the_music(tmp_path):
+    def tone(name, freq, seconds):
+        path = tmp_path / name
+        subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i"]
+            + [f"sine=frequency={freq}:duration={seconds}", str(path)],
+            check=True,
+            timeout=60,
+        )
+        return path
+
+    out = tmp_path / "out.mp3"
+    seconds = make_mix("overlay", tone("a.wav", 220, 35), tone("b.wav", 880, 4), out)
+    assert seconds == 30.0 and abs(mixer.probe(out) - 30.0) < 1.5
+
+
 def test_unwritable_workdir_turns_mixes_off_without_failing(tmp_path):
     blocker = tmp_path / "file"
     blocker.write_bytes(b"x")  # a file in place of the parent: mkdir cannot work
@@ -486,6 +547,7 @@ def test_first_file_hint_says_what_comes_next(service):
     wait_idle(service.svc)
     said = texts(service.api)
     assert len(said) == 1 and "второй" in said[0] and "склейку или наложение" in said[0]
+    assert "первым должна быть музыка" in said[0]
 
 
 @pytest.mark.parametrize("tools_on", [True, False])

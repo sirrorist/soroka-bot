@@ -18,7 +18,11 @@ MIN_SECONDS = 15.0  # shortest result
 MAX_SECONDS = 30.0  # longest result
 TARGET = 24.0
 FADE = 3.0  # crossfade length of the join
-QUIET = 0.3  # gain of the second track in the overlay
+# Overlay levels. The orchestrator proposed these (the owner named none): the track
+# laid on top is the foreground, the first one (the music bed) sits under it.
+BED_GAIN = 0.6
+TOP_GAIN = 1.0
+MIN_TOP = 0.5  # shortest second track that is worth looping
 RUN_TIMEOUT = 120  # seconds for one ffmpeg run
 PROBE_TIMEOUT = 15
 NORM = "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,aformat=channel_layouts=stereo"
@@ -36,7 +40,12 @@ class MixError(Exception):
 
 
 def base(*paths_and_limits):
-    """Common ffmpeg head with one `-t limit -i path` pair per input."""
+    """Common ffmpeg head: `[-stream_loop -1] -t limit -i path` per input.
+
+    An input is (path, limit) or (path, limit, True) to loop it up to `limit`.
+    `-stream_loop` is an input option like `-t`, so the protocol and format
+    whitelists still apply to it (the `aloop` filter would buffer samples).
+    """
     args = [
         "ffmpeg",
         "-hide_banner",
@@ -49,8 +58,11 @@ def base(*paths_and_limits):
         "-filter_complex_threads",
         "1",
     ]
-    for path, limit in paths_and_limits:
-        args += input_guard() + ["-t", f"{limit:.2f}", "-i", str(path)]
+    for path, limit, *loop in paths_and_limits:
+        args += input_guard()
+        if loop and loop[0]:
+            args += ["-stream_loop", "-1"]
+        args += ["-t", f"{limit:.2f}", "-i", str(path)]
     return args
 
 
@@ -92,12 +104,16 @@ def plan(mode, dur_a, dur_b):
             )
         return part, part, total
     if mode == "overlay":
-        total = min(MAX_SECONDS, max(dur_a, dur_b))
+        # The first file (the music) sets the length; the second is laid over it
+        # and looped when shorter.
+        total = min(MAX_SECONDS, dur_a)
         if total < MIN_SECONDS:
             raise MixError(
-                f"Для наложения нужен хотя бы один трек от {MIN_SECONDS:.0f} с."
+                f"Для наложения первый трек (музыка) должен быть от {MIN_SECONDS:.0f} с."
             )
-        return min(total, dur_a), min(total, dur_b), total
+        if dur_b < MIN_TOP:
+            raise MixError("Второй трек слишком короткий для наложения.")
+        return total, total, total
     raise MixError("Неизвестный режим.")
 
 
@@ -108,13 +124,15 @@ def concat_args(a, b, out, limit_a, limit_b):
     return base((a, limit_a), (b, limit_b)) + ["-filter_complex", graph] + tail(out)
 
 
-def overlay_args(a, b, out, limit_a, limit_b, total):
+def overlay_args(a, b, out, limit_a, limit_b, total, loop_b=False):
+    # alimiter: with normalize=0 the two levels add up and could clip. limit 0.89 is
+    # about -1 dBFS; level=0 turns off its auto level-up to 0 dBFS (mp3 overshoot).
     graph = (
-        f"[0:a]{NORM}[x];[1:a]{NORM},volume={QUIET:g}[y];"
-        "[x][y]amix=inputs=2:duration=longest:normalize=0[o]"
+        f"[0:a]{NORM},volume={BED_GAIN:g}[x];[1:a]{NORM},volume={TOP_GAIN:g}[y];"
+        "[x][y]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.89:level=0[o]"
     )
     return (
-        base((a, limit_a), (b, limit_b))
+        base((a, limit_a), (b, limit_b, loop_b))
         + ["-filter_complex", graph, "-t", f"{total:.2f}"]
         + tail(out)
     )
@@ -125,7 +143,8 @@ def build(mode, a, b, out, dur_a, dur_b):
     limit_a, limit_b, total = plan(mode, dur_a, dur_b)
     if mode == "concat":
         return concat_args(a, b, out, limit_a, limit_b), total
-    return overlay_args(a, b, out, limit_a, limit_b, total), total
+    loop_b = dur_b < total  # a short second track repeats over the whole mix
+    return overlay_args(a, b, out, limit_a, limit_b, total, loop_b), total
 
 
 def probe(path):

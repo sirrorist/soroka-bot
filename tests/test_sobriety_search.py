@@ -446,3 +446,160 @@ def test_tools_refusal_keeps_abilities_and_drops_only_the_hint(system):
         time.sleep(0.01)
     service.shutdown()
     assert seen == [config.system + MIX_ABILITY + HINT, config.system + MIX_ABILITY]
+
+
+def test_calls_under_tool_choice_none_get_a_limit_reply_and_another_round():
+    rounds = []
+
+    def streamer(config, messages, stop, tools=None, tool_choice="auto"):
+        rounds.append((tool_choice, [m["role"] for m in messages]))
+        if len(rounds) <= 4:  # 3 budgeted calls, then one ignored "none"
+            yield ToolCall(f"c{len(rounds)}", "web_search", "{}")
+        else:
+            yield "Ответ по найденному"
+
+    t = FakeTools(max_calls=3)
+    api, _ = run(streamer, t)
+    assert len(t.calls) == 3 and [r[0] for r in rounds][-2:] == ["none", "none"]
+    # the ignored call got the limit reply as a tool message
+    assert rounds[-1][1][-2:] == ["assistant", "tool"]
+    assert sent(api) == [
+        "Ответ по найденному\n\nИсточники:\nhttps://s.example/1\nhttps://s.example/2"
+    ]
+
+
+def test_empty_text_after_the_limit_runs_a_fallback_round_without_tools():
+    seen = []
+
+    def streamer(config, messages, stop, tools=None, tool_choice="auto"):
+        seen.append((tools, messages))
+        if tools:
+            yield ToolCall(f"c{len(seen)}", "web_search", "{}")
+        else:
+            yield "Итог из найденного"
+
+    t = FakeTools(max_calls=1)
+    api, _ = run(streamer, t, text="курс?")
+    tools, plain = seen[-1]
+    assert tools is None and all(m["role"] != "tool" for m in plain)
+    assert "web_search" not in plain[0]["content"]
+    roles = [m["role"] for m in plain]
+    assert roles == ["system", "user"]  # no two user messages in a row
+    body = plain[-1]["content"]
+    assert body.startswith("курс?") and "по найденному" in body
+    assert "НАЧАЛО РЕЗУЛЬТАТОВ ПОИСКА" in body and "КОНЕЦ РЕЗУЛЬТАТОВ ПОИСКА" in body
+    assert "данные из интернета" in plain[0]["content"]  # the caveat is in system
+    # only the call that really ran: the limit reply is not folded in
+    assert body.count("результат") == 1 and "Лимит" not in body
+    assert sent(api) == [
+        "Итог из найденного\n\nИсточники:\nhttps://s.example/1\nhttps://s.example/2"
+    ]
+
+
+def test_model_that_never_answers_ends_in_bounded_rounds_and_old_message():
+    rounds = []
+
+    def streamer(config, messages, stop, tools=None, tool_choice="auto"):
+        rounds.append(tools)
+        if tools:
+            yield ToolCall(f"c{len(rounds)}", "web_search", "{}")
+        yield from ()
+
+    t = FakeTools(max_calls=2)
+    api, _ = run(streamer, t)
+    # 2 budgeted + 2 extra (the 3rd extra is dropped) + 1 fallback without tools
+    assert len(rounds) == 2 + 3 + 1 and rounds[-1] is None
+    assert sent(api) == ["Не получилось ответить. Попробуйте ещё раз чуть позже."]
+
+
+def test_text_with_calls_after_the_limit_is_taken_as_the_answer():
+    n = []
+
+    def streamer(config, messages, stop, tools=None, tool_choice="auto"):
+        n.append(1)
+        if tool_choice == "auto":
+            yield ToolCall("c1", "web_search", "{}")
+        else:
+            yield "Вот ответ"
+            yield ToolCall("c2", "web_search", "{}")
+
+    api, _ = run(streamer, FakeTools(max_calls=1))
+    assert len(n) == 2 and sent(api)[0].startswith("Вот ответ")
+
+
+def fallback_plain(fake_tools, history=(), abilities="", max_calls=1):
+    seen = []
+
+    def streamer(config, messages, stop, tools=None, tool_choice="auto"):
+        seen.append((tools, messages))
+        if tools:
+            yield ToolCall(f"c{len(seen)}", "web_search", "{}")
+        else:
+            yield "итог"
+
+    api = RecordingApi()
+    service = ChatService(
+        CONFIG, "0:x", api=api, streamer=streamer, tools=fake_tools(max_calls)
+    )
+    service.start()
+    service.submit(101, 101, "вопрос", list(history), abilities)
+    deadline = time.monotonic() + 5
+    while service.busy(101) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    service.shutdown()
+    return seen[-1]
+
+
+def test_fallback_round_keeps_abilities_and_the_conversation():
+    from sobriety.bot import MIX_ABILITY
+
+    history = [
+        {"role": "user", "content": "привет"},
+        {"role": "assistant", "content": "здравствуй"},
+    ]
+    tools, plain = fallback_plain(FakeTools, history, MIX_ABILITY)
+    assert tools is None
+    assert plain[0]["content"].startswith(CONFIG.system + MIX_ABILITY)
+    assert plain[1:3] == history
+    assert [m["role"] for m in plain] == ["system", "user", "assistant", "user"]
+    assert plain[-1]["content"].startswith("вопрос")
+
+
+def test_fallback_round_cuts_the_results_to_the_limit():
+    from sobriety import llm
+
+    class Long(FakeTools):
+        def execute(self, call, allowed):
+            return ToolResult("я" * (llm.FALLBACK_CHARS * 2))
+
+    _, plain = fallback_plain(Long)
+    body = plain[-1]["content"]
+    assert body.count("я") == llm.FALLBACK_CHARS
+
+
+def test_no_fallback_round_after_a_router_failure_or_a_stop():
+    rounds = []
+
+    def failing(config, messages, stop, tools=None, tool_choice="auto"):
+        rounds.append(tools)
+        if len(rounds) == 1:
+            yield ToolCall("c1", "web_search", "{}")
+        else:
+            raise RouterError("HTTP 500", 500)
+
+    api, _ = run(failing, FakeTools(max_calls=1))
+    assert len(rounds) == 2 and all(rounds)  # no round without tools
+    assert sent(api) == ["Не получилось ответить. Попробуйте ещё раз чуть позже."]
+
+    rounds.clear()
+
+    def stopping(config, messages, stop, tools=None, tool_choice="auto"):
+        rounds.append(tools)
+        if len(rounds) == 1:
+            yield ToolCall("c1", "web_search", "{}")
+        else:
+            stop.set()
+            yield from ()
+
+    api, _ = run(stopping, FakeTools(max_calls=1))
+    assert len(rounds) == 2 and all(rounds) and sent(api) == []
