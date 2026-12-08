@@ -1081,3 +1081,25 @@ def test_startup_accepts_owner_who_has_not_opened_private_chat(app, monkeypatch)
         runner.signal, "signal", lambda sig, fn: signals.update({sig: fn})
     )
     runner.main()
+
+
+def test_bad_search_settings_disable_only_search_not_the_bot(app, monkeypatch):
+    import sobriety.__main__ as runner
+
+    calls = []
+
+    def call(method, *args, **kwargs):
+        calls.append(method)
+        return (
+            {"username": "tracker_bot"} if method == "getMe" else {"url": "configured"}
+        )
+
+    monkeypatch.setenv("SOBRIETY_TAVILY_API_KEY", "tavily-key-12345")
+    monkeypatch.setenv("SOBRIETY_SEARCH_MAX_CALLS", "not-a-number")
+    monkeypatch.setattr(runner.Settings, "from_env", lambda: app.bot.settings)
+    monkeypatch.setattr(runner, "Store", lambda path: app.store)
+    monkeypatch.setattr(runner, "Telegram", lambda token: SimpleNamespace(call=call))
+    monkeypatch.setattr(runner.signal, "signal", lambda *args: None)
+    with pytest.raises(SystemExit):
+        runner.main()
+    assert calls == ["getMe", "getWebhookInfo"]  # got past the search setup

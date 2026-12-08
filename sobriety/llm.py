@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 from .api import ApiError, NetworkError, NoRedirect, Telegram
 from .diagnostics import operation
+from .tools import HINT, ToolCall, ToolResult, user_urls
 
 log = logging.getLogger("sobriety")
 
@@ -120,11 +121,18 @@ def split(text, limit=TG_LIMIT):
 
 
 class RouterError(Exception):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
 
 
-def stream(config, messages, stop, opener=None):
-    """Yield content pieces from the router's SSE stream; reasoning is ignored."""
+def stream(config, messages, stop, opener=None, tools=None, tool_choice="auto"):
+    """Yield content pieces from the router's SSE stream; reasoning is ignored.
+
+    With `tools` the finished tool calls follow the text as ToolCall objects.
+    `tool_choice="none"` keeps the schemas (history may hold tool messages)
+    but forbids new calls.
+    """
     body = {
         "model": config.model,
         "messages": messages,
@@ -132,6 +140,9 @@ def stream(config, messages, stop, opener=None):
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = tool_choice
     # The combo's models reason before answering and the reasoning counts
     # against max_tokens; with a small budget the visible answer is empty.
     # Measured 2026-11-12: "low" halves the reasoning, enable_thinking=false
@@ -162,9 +173,26 @@ def stream(config, messages, stop, opener=None):
             if code in (502, 503, 504) and attempt == 1 and not stop.is_set():
                 time.sleep(2)
                 continue
-            raise RouterError(f"HTTP {code}") from None
+            raise RouterError(f"HTTP {code}", code) from None
         except (OSError, http.client.HTTPException):
             raise RouterError("connection") from None
+    slots = []  # tool calls in arrival order: [id, name, arguments]
+    by_index = {}
+
+    def slot_for(part):
+        """Chunks of one call share an index; a new id (or a new index) is a new call."""
+        index = part.get("index")
+        call_id = part.get("id") if isinstance(part.get("id"), str) else ""
+        slot = by_index.get(index) if index is not None else None
+        if index is None and slots:
+            slot = slots[-1]
+        if slot is None or (call_id and slot[0] and slot[0] != call_id):
+            slot = ["", "", ""]
+            slots.append(slot)
+            if index is not None:
+                by_index[index] = slot
+        return slot
+
     with response:
         try:
             for raw in response:
@@ -177,7 +205,7 @@ def stream(config, messages, stop, opener=None):
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
-                    return
+                    break
                 try:
                     chunk = json.loads(data)
                 except ValueError:
@@ -199,8 +227,22 @@ def stream(config, messages, stop, opener=None):
                     piece = delta.get("content")
                     if isinstance(piece, str) and piece:
                         yield piece
+                    for part in delta.get("tool_calls") or []:
+                        if not isinstance(part, dict):
+                            continue
+                        slot = slot_for(part)
+                        function = part.get("function") or {}
+                        if isinstance(part.get("id"), str):
+                            slot[0] = part["id"]
+                        if isinstance(function.get("name"), str):
+                            slot[1] += function["name"]
+                        if isinstance(function.get("arguments"), str):
+                            slot[2] += function["arguments"]
         except (OSError, http.client.HTTPException):
             raise RouterError("connection lost") from None
+    for number, (call_id, name, arguments) in enumerate(slots):
+        if name:
+            yield ToolCall(call_id or f"call_{number}", name, arguments)
 
 
 @dataclass
@@ -214,8 +256,18 @@ class Job:
 
 
 class ChatService:
-    def __init__(self, config, token, api=None, streamer=stream, clock=time.monotonic):
+    def __init__(
+        self,
+        config,
+        token,
+        api=None,
+        streamer=stream,
+        clock=time.monotonic,
+        tools=None,
+    ):
         self.config = config
+        self.tools = tools  # tools.Tools or None: search is off
+        self.tools_off = False  # set when the model rejects `tools`
         self.api = api or Telegram(token)
         self.streamer = streamer
         self.clock = clock
@@ -249,7 +301,8 @@ class ChatService:
 
     def submit(self, user_id, chat_id, text, history):
         """Queue a reply. Returns 'busy', 'full' or 'ok'."""
-        messages = [{"role": "system", "content": self.config.system}]
+        system = self.config.system + (HINT if self._tools_on() else "")
+        messages = [{"role": "system", "content": system}]
         messages += window(history, self.config.history_chars)
         messages.append({"role": "user", "content": text[:MAX_INPUT]})
         job = Job(
@@ -323,11 +376,15 @@ class ChatService:
         except NetworkError:
             return 2
 
-    def _send(self, chat_id, text):
+    def _send(self, chat_id, text, preview=True):
         for part in split(text):
+            fields = {"chat_id": chat_id, "text": part}
+            if not preview:
+                # Telegram would open every link of a search answer by itself.
+                fields["link_preview_options"] = {"is_disabled": True}
             for attempt in (1, 2, 3):
                 try:
-                    self.api.call("sendMessage", {"chat_id": chat_id, "text": part})
+                    self.api.call("sendMessage", fields)
                     break
                 except ApiError as exc:
                     if exc.code != 429 or attempt == 3:
@@ -338,29 +395,114 @@ class ChatService:
                         raise
                     time.sleep(2)
 
+    def _tools_on(self):
+        return self.tools is not None and not self.tools_off
+
+    def _round(self, job, messages, offer, choice="auto", first=False):
+        """One model call: (text, tool calls, failed). Drafts show the text.
+
+        `first`: no tool results yet, so a 400/422 means the model cannot take
+        `tools` at all (later rounds fail like any other round).
+        """
+        for attempt in (1, 2):
+            text, shown, next_draft = "", "", self.clock() + DRAFT_INTERVAL
+            calls = []
+            try:
+                if offer:
+                    pieces = self.streamer(
+                        self.config,
+                        messages,
+                        job.stop,
+                        tools=offer,
+                        tool_choice=choice,
+                    )
+                else:
+                    pieces = self.streamer(self.config, messages, job.stop)
+                for piece in pieces:
+                    if isinstance(piece, ToolCall):
+                        calls.append(piece)
+                        continue
+                    text += piece
+                    now = self.clock()
+                    if now >= next_draft and text.strip() and text != shown:
+                        shown = text
+                        delay = self._draft(job, text[:TG_LIMIT])
+                        next_draft = self.clock() + max(DRAFT_INTERVAL, delay)
+            except RouterError as exc:
+                if (
+                    offer
+                    and first
+                    and attempt == 1
+                    and exc.code in (400, 422)
+                    and not text
+                ):
+                    # The model does not take `tools`: work as before, without search.
+                    self.tools_off = True
+                    log.warning("Поиск: модель не принимает tools, поиск выключен")
+                    messages[0] = {"role": "system", "content": self.config.system}
+                    offer = None
+                    continue
+                log.warning("LLM: роутер недоступен (%s)", exc)
+                return text, [], True
+            return text, calls if offer and choice != "none" else [], False
+        return "", [], True
+
     def _run(self, job):
         started = self.clock()
         self._draft(job, "")  # "Thinking..." placeholder
-        text, shown, next_draft = "", "", self.clock() + DRAFT_INTERVAL
-        failed = False
-        try:
-            for piece in self.streamer(self.config, job.messages, job.stop):
-                text += piece
-                now = self.clock()
-                if now >= next_draft and text.strip() and text != shown:
-                    shown = text
-                    delay = self._draft(job, text[:TG_LIMIT])
-                    next_draft = self.clock() + max(DRAFT_INTERVAL, delay)
-        except RouterError as exc:
-            failed = True
-            log.warning("LLM: роутер недоступен (%s)", exc)
+        messages = list(job.messages)
+        budget = self.tools.config.max_calls if self._tools_on() else 0
+        used, sources = 0, []
+        allowed = user_urls(job.text) if self._tools_on() else set()
+        while True:
+            # Once the history holds tool messages the schemas must stay, but
+            # with no budget left the model may not call anything new.
+            offer = self.tools.schemas if self._tools_on() else None
+            text, calls, failed = self._round(
+                job,
+                messages,
+                offer,
+                "auto" if budget > 0 else "none",
+                first=not used,
+            )
+            if not calls or failed or job.stop.is_set():
+                break
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": text or None,
+                    "tool_calls": [
+                        {
+                            "id": c.id,
+                            "type": "function",
+                            "function": {"name": c.name, "arguments": c.arguments},
+                        }
+                        for c in calls
+                    ],
+                }
+            )
+            self._draft(job, "Ищу в интернете…")
+            for call in calls:
+                if budget > 0:
+                    budget -= 1
+                    used += 1
+                    result = self.tools.execute(call, allowed)
+                    sources += result.urls
+                else:
+                    result = ToolResult(
+                        "Лимит вызовов исчерпан, отвечай по найденному."
+                    )
+                messages.append(
+                    {"role": "tool", "tool_call_id": call.id, "content": result.text}
+                )
         text = text.strip()
         stopped = job.stop.is_set()
         log.info(
-            "LLM: ответ %s символов за %.1f с%s",
+            "LLM: ответ %s символов за %.1f с%s, вызовов поиска %s",
             len(text),
             self.clock() - started,
             ", остановлен" if stopped else "",
+            used,
         )
         if not text:
             if not stopped:
@@ -373,5 +515,8 @@ class ChatService:
             text += "\n\n[ответ оборвался]"
         elif stopped:
             text += " …"
-        self._send(job.chat_id, text)
+        elif sources and "http" not in text:
+            unique = list(dict.fromkeys(sources))[:3]
+            text += "\n\nИсточники:\n" + "\n".join(unique)
+        self._send(job.chat_id, text, preview=not used)
         return text

@@ -17,10 +17,14 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=8m,mode=1777
-    mem_limit: 64m
-    memswap_limit: 64m
-    cpus: 0.25
-    pids_limit: 32
+    # 384m: пик ffmpeg склейки 276 МБ (замер: два loudnorm по ~106 МБ, ffmpeg 6.1.1,
+    # Docs) + бот; файлы миксов - в каталоге данных, не в RAM.
+    # ВНИМАНИЕ: замер сделан на ffmpeg хоста, а в образе sobriety другой ffmpeg
+    # (пакет python:3.11-slim) - пик в образе замерить при выкате (commands.md).
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 0.5
+    pids_limit: 64
     cap_drop: ["ALL"]
     security_opt:
       - no-new-privileges:true

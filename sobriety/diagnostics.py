@@ -26,6 +26,7 @@ CALLBACKS = {
     "received",
     "promise",
     "cancelgift",
+    "mix",
 }
 
 

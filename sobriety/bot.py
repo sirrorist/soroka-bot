@@ -7,6 +7,7 @@ from html import escape
 from .api import ApiError, NetworkError
 from .clock import UTC, accounting_date, parse_start
 from .diagnostics import CALLBACKS, event_action, operation
+from .media import extract
 from .views import (
     HOLIDAY_BUTTON,
     MESSAGE_BUTTON,
@@ -23,10 +24,11 @@ log = logging.getLogger("sobriety")
 
 
 class Bot:
-    def __init__(self, settings, store, api, username, now=None, chat=None):
+    def __init__(self, settings, store, api, username, now=None, chat=None, mixer=None):
         self.settings, self.store, self.api = settings, store, api
         self.username = username
         self.chat = chat
+        self.mixer = mixer
         self.now = now or (lambda: datetime.now(UTC))
         store.register(settings.subjects)
 
@@ -302,6 +304,43 @@ class Bot:
         else:
             log.info("LLM: запрос поставлен в очередь")
 
+    def media_input(self, actor, message):
+        """Audio-like files of a subject in private go to the mixer."""
+        found = extract(message)
+        if not found or not self.mixer or message["chat"]["type"] != "private":
+            return False
+        if actor not in {s.user_id for s in self.settings.subjects}:
+            return False
+        state = self.mixer.accept(actor, message["chat"]["id"], *found)
+        reply = {
+            "off": "Миксы сейчас недоступны.",
+            "toobig": "Файл больше 20 МБ. Пришлите поменьше.",
+            "busy": "Я ещё обрабатываю прошлый файл. Подождите немного.",
+            "full": "Сейчас много запросов. Попробуйте через минуту.",
+        }.get(state)
+        if reply:
+            self.send(message, reply)
+        else:
+            log.info("Микс: файл поставлен в очередь")
+        return True
+
+    def mix_choice(self, actor, message, callback, mode):
+        private = message["chat"]["type"] == "private"
+        state = (
+            self.mixer.choose(actor, message["chat"]["id"], mode)
+            if self.mixer and private
+            else "none"
+        )
+        text = {
+            "off": "Миксы сейчас недоступны.",
+            "none": "Файлы не найдены или уже обработаны. Пришлите два трека заново.",
+            "busy": "Я ещё занят. Подождите немного.",
+            "full": "Сейчас много запросов. Попробуйте через минуту.",
+        }.get(state)
+        self.answer_callback(
+            {"callback_query_id": callback["id"], **({"text": text} if text else {})}
+        )
+
     def handle(self, update):
         with operation(event_action(update)):
             return self._handle(update)
@@ -362,6 +401,8 @@ class Bot:
             return
         text = message.get("text")
         if not isinstance(text, str):
+            if self.media_input(actor, message):
+                return
             log.info("Сообщение пропущено: reason=message_without_text")
             return
         if text.startswith("/"):
@@ -568,6 +609,10 @@ class Bot:
                     "show_alert": True,
                 },
             )
+            return
+        if action == "mix":
+            if uid == actor:
+                self.mix_choice(actor, message, callback, extra)
             return
         if action == "promise" and message["chat"]["type"] != "private":
             token = self.store.gift_invite(

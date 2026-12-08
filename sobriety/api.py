@@ -6,6 +6,7 @@ import logging
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 from .diagnostics import action, redact
 
@@ -48,6 +49,13 @@ class ApiError(Exception):
 
 class NetworkError(Exception):
     pass
+
+
+class FileTooBig(Exception):
+    pass
+
+
+MAX_UPLOAD = 5 * 1024 * 1024  # a 30 s mp3 is below 1 MB
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -130,3 +138,69 @@ class Telegram:
                 data.get("error_code"), retry, method=method, description=description
             )
         return data.get("result")
+
+    def download(self, file_id, dest, limit, timeout=30, total=90):
+        """Save a Bot API file to `dest`. Raises ApiError/NetworkError, never the token."""
+        info = self.call("getFile", {"file_id": file_id})
+        path = info.get("file_path") if isinstance(info, dict) else None
+        size = info.get("file_size") if isinstance(info, dict) else None
+        if not isinstance(path, str) or not path or ".." in path.split("/"):
+            raise ApiError(None, method="getFile")
+        if type(size) is int and size > limit:
+            raise FileTooBig
+        request = urllib.request.Request(
+            f"https://api.telegram.org/file/bot{self._token}/{path}"
+        )
+        deadline = time.monotonic() + total
+        received = 0
+        try:
+            with self._opener.open(request, timeout=timeout) as response:
+                with open(dest, "wb") as out:
+                    while chunk := response.read(65536):
+                        received += len(chunk)
+                        if received > limit:
+                            raise FileTooBig
+                        if time.monotonic() > deadline:
+                            raise NetworkError("Telegram download timed out")
+                        out.write(chunk)
+        except (OSError, http.client.HTTPException):
+            raise NetworkError("Telegram connection failed") from None
+        log.info("Telegram download: OK (%s байт)", received)
+
+    def send_audio(self, chat_id, path, title, timeout=60):
+        """sendAudio with a multipart upload of a small local file."""
+        boundary = "sb" + uuid.uuid4().hex
+        parts = [
+            (name, None, str(value).encode())
+            for name, value in (("chat_id", chat_id), ("title", title))
+        ]
+        with open(path, "rb") as source:
+            parts.append(("audio", "mix.mp3", source.read(MAX_UPLOAD + 1)))
+        if len(parts[-1][2]) > MAX_UPLOAD:
+            raise ApiError(None, method="sendAudio")
+        body = b""
+        for name, filename, data in parts:
+            disposition = f'form-data; name="{name}"'
+            if filename:
+                disposition += f'; filename="{filename}"'
+            body += f"--{boundary}\r\nContent-Disposition: {disposition}\r\n".encode()
+            if filename:
+                body += b"Content-Type: audio/mpeg\r\n"
+            body += b"\r\n" + data + b"\r\n"
+        body += f"--{boundary}--\r\n".encode()
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{self._token}/sendAudio",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        try:
+            try:
+                with self._opener.open(request, timeout=timeout) as response:
+                    data = json.load(response)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    raise ApiError(exc.code, method="sendAudio") from None
+        except (OSError, ValueError, http.client.HTTPException):
+            raise NetworkError("Telegram connection failed") from None
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            raise ApiError(None, method="sendAudio")

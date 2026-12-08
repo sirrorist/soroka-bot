@@ -1,6 +1,8 @@
 """Run with python -m sobriety; a different token from Soroka is required."""
 
 import logging
+import os
+import shutil
 import signal
 import time
 from datetime import datetime
@@ -10,8 +12,10 @@ from .bot import Bot
 from .clock import UTC
 from .diagnostics import configure_logging, operation
 from .llm import ChatService
+from .media import MixService
 from .settings import Settings
 from .store import Store
+from .tools import SearchConfig, Tools
 
 log = logging.getLogger("sobriety")
 
@@ -30,7 +34,27 @@ def main():
     signal.signal(signal.SIGINT, stop)
     api = Telegram(settings.token)
     with_store = Store(settings.db_path)
-    chat = ChatService(settings.llm, settings.token) if settings.llm else None
+    try:
+        search = SearchConfig.from_env()
+    except ValueError:
+        # A bad search setting costs only the search, not the whole bot.
+        log.warning(
+            "Некорректные значения поиска (ключ или SOBRIETY_SEARCH_*): поиск выключен"
+        )
+        search = None
+    chat = None
+    if settings.llm:
+        chat = ChatService(
+            settings.llm, settings.token, tools=Tools(search) if search else None
+        )
+    # Mixes need ffmpeg in the image; without it the bot works as before.
+    mixer = None
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        # By default next to the SQLite file, i.e. in the bot's own data dir.
+        mixer = MixService(
+            api,
+            os.environ.get("SOBRIETY_MIX_DIR") or settings.db_path.parent / "mix",
+        )
     try:
         identity = api.call("getMe")
         if (
@@ -46,10 +70,14 @@ def main():
             raise SystemExit(
                 "У бота настроен webhook. Проверьте отдельный токен счётчика."
             )
-        bot = Bot(settings, with_store, api, identity["username"], chat=chat)
+        bot = Bot(
+            settings, with_store, api, identity["username"], chat=chat, mixer=mixer
+        )
         if chat:
             chat.start()
-            log.info("Общение с ИИ включено")
+            log.info("Общение с ИИ включено%s", "; поиск включён" if search else "")
+        if mixer:
+            log.info("Миксы включены" if mixer.start() else "Миксы выключены")
         api.call("deleteMyCommands")
         private_ids = {s.user_id for s in settings.subjects}
         scopes = {b.chat_id for b in settings.bindings} | {
@@ -148,6 +176,8 @@ def main():
             "Счётчик остановлен из-за ошибки; подробности в логах."
         ) from None
     finally:
+        if mixer:
+            mixer.shutdown()
         if chat:
             chat.shutdown()
             bot_turns = chat.drain()
